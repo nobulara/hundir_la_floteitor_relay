@@ -1,0 +1,147 @@
+Relay WebSocket para "Hundir la floteitor"
+==========================================
+
+Motivación
+----------
+El juego usa bevy_matchbox (WebRTC P2P). El signaling funciona, pero la conexión
+real depende de que WebRTC pueda atravesar NATs. Matchbox usa solo STUN (sin TURN),
+así que:
+- En local / misma red: conecta instantáneo (candidatos host).
+- Entre redes distintas: a veces conecta, a veces tarda mucho o no conecta
+  (NAT simétrico/CGNAT/firewalls) porque no hay relay TURN de fallback.
+
+No es un problema de itch.io (itch sirve por HTTPS y el juego usa wss://; la
+prueba con dos navegadores en local vía itch.io conecta al instante).
+
+Solución propuesta: relay por WebSocket
+---------------------------------------
+En vez de P2P, cada cliente abre un wss:// al servidor y el servidor reenvía los
+mensajes entre los dos jugadores de la sala. Para un juego por turnos con mensajes
+pequeños es más simple y fiable (sin ICE/STUN/TURN/NAT).
+
+Arquitectura:
+
+  Navegador A (itch.io, WASM) --wss-->  Fly: servidor WS  <--wss-- Navegador B
+                                        (room "partida-123")
+                                           A <-> B (relay opaco)
+
+Proyecto creado
+---------------
+Ruta: /home/lareitor/Proyectos/Rust/hundir_la_floteitor_relay
+
+Archivos:
+- Cargo.toml   (axum + tokio + websockets)
+- src/main.rs  (servidor)
+- Dockerfile
+- fly.toml
+- README.md
+
+Compila: `cargo check` OK.
+
+Protocolo
+---------
+- Endpoint WS:  wss://HOST/ws/{room}?next=2
+- Salud:        GET /  -> "ok"
+
+Mensajes de control (texto JSON, emitidos por el servidor):
+- {"type":"waiting"}   -> conectado, esperando rival.
+- {"type":"matched"}   -> ya hay 2 jugadores; empieza la partida.
+- {"type":"peer_left"} -> el rival se desconectó.
+- (posible) {"type":"error","msg":"..."} 
+
+Mensajes de juego (opacos, el servidor no los interpreta):
+- Cliente -> servidor: frame Binary/Text con el payload del juego.
+- Servidor -> rival:   reenvía el mismo frame tal cual.
+
+Nota: para evitar ambigüedad con el chat, conviene que el cliente envíe los
+mensajes de juego como frames BINARIOS y trate como control solo los textos JSON
+con "type=..." que envía el servidor. (El servidor reenvía ambos.)
+
+Cómo funciona el servidor
+-------------------------
+Estado en memoria:
+- HashMap<String, Room>, donde Room tiene un único "waiting" opcional.
+- WaitingPeer { tx: mpsc::UnboundedSender<Message>, matched: oneshot::Sender<...> }
+
+Flujo por conexión a /ws/{room}:
+1. Si no hay nadie esperando en la sala: se guarda como waiting y se envía
+   {"type":"waiting"}. Se queda esperando a que llegue un rival o a que se cierre.
+2. Si ya hay alguien esperando: se emparejan, se envía {"type":"matched"} a ambos.
+3. Bucle de relay: todo frame (Binary/Text) recibido de A se reenvía a B y viceversa.
+4. Si uno se desconecta: se envía {"type":"peer_left"} al otro y se limpia.
+
+Detalles:
+- Emparejamiento por cola por sala (3º y 4º formarían otra partida).
+- Si el que estaba "waiting" ya se desconectó (canal cerrado), se descarta.
+- Limpieza de la entrada de sala cuando queda vacía.
+
+Núcleo (idea):
+
+  if let Some(waiting) = room_entry.waiting.take() {
+      // emparejar: pasar tx mutuos, enviar "matched" a ambos, relay bidireccional
+  } else {
+      // registrar como waiting, enviar "waiting", aguardar matched o cierre
+  }
+
+Ejecutar en local
+-----------------
+  cd /home/lareitor/Proyectos/Rust/hundir_la_floteitor_relay
+  cargo run
+  # escucha en 0.0.0.0:8080 (o $PORT)
+
+Prueba rápida (dos terminales):
+  websocat 'ws://127.0.0.1:8080/ws/test?next=2'
+
+Despliegue en Fly
+-----------------
+Tiene que estar en un host público con wss:// (itch.io es HTTPS). Se puede
+reutilizar Fly (el mismo que usaba matchbox).
+
+  fly launch --no-deploy
+  fly deploy
+
+Notas de fly.toml:
+- min_machines_running = 1 (evita cold start al conectar).
+- internal_port = 8080, force_https = true.
+
+El cliente debería conectar a:
+  wss://<tu-app>.fly.dev/ws/hundir_la_floteitor?next=2
+
+Cambios necesarios en el cliente (juego, src/lib.rs)
+----------------------------------------------------
+Reemplazar bevy_matchbox por un recurso propio (RelaySocket) con la misma forma
+de uso. La lógica/formatos de mensajes del juego NO cambian.
+
+Recurso nuevo (ejemplo de forma):
+  struct RelaySocket { tx_out, rx_in, status: Connecting|Waiting|Matched|PeerLeft|Error }
+  (en WASM: web-sys::WebSocket o ewebsock; bomba de cola por frame)
+
+Mapeo 1:1:
+- iniciar_conexion (L808-L812): crear RelaySocket::connect(url) en vez de
+  MatchboxSocket::new_reliable(url). Cambiar mensaje a "Conectando al servidor...".
+- observar_conexion (L814-L832): en vez de try_update_peers()/connected_peers(),
+  hacer pump() y si status == Matched -> pasar a ColocandoBarcos y enviar_numero_aleatorio().
+  Si error -> fallback a modo local (como ya hace).
+- enviar_mensaje (L1768-L1774): socket.send(bytes) al rival (un solo destino;
+  el servidor reenvía). Ya no hay "for peer in connected_peers()".
+- escuchar_mensajes (L1534+): drenar mensajes entrantes y procesarlos igual
+  (String::from_utf8_lossy). Filtrar/ignorar control JSON del servidor si llega por el
+  mismo canal de lectura.
+- Firmas a cambiar (MatchboxSocket -> RelaySocket): observar_conexion,
+  gestionar_boton_listo, gestionar_boton_disparar, gestionar_mensaje_disparo,
+  enviar_numero_aleatorio, gestion_chat, escuchar_mensajes.
+
+También conviene:
+- Usar sala por partida (o al menos ?next=2) para no mezclar jugadores.
+- Mostrar estado real ("conectando / esperando rival / conectado P2P") en vez del
+  mensaje fijo "Conectado al servidor..." que se imprime al inicio.
+- Quitar dependencia bevy_matchbox/matchbox_socket de Cargo.toml cuando no se use.
+
+Limitaciones actuales del relay
+-------------------------------
+- Solo 2 jugadores por sala.
+- Estado en memoria (una sola instancia Fly basta; si se escala a varias haría
+  falta estado compartido).
+- Sin reconexión ni reanudación de partida.
+- Sin auth. Para un juego pequeño está bien; si se abusa, añadir límites.
+- CORS/TLS lo gestiona Fly; el cliente debe usar wss://.
